@@ -1,0 +1,527 @@
+            
+<html>
+    <head>
+        <script src="https://assets.crowd.aws/crowd-html-elements.js"></script>
+        <script src="https://unpkg.com/@panzoom/panzoom/dist/panzoom.min.js"></script>
+        <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
+    </head>
+    <body>
+        <crowd-form id="crowdForm">
+            <!-- Replace with data loaded from input manifest -->
+            <div id="root"
+                data-pages='[
+                    {% for page in task.input.pages %}
+                        "{{ page | grant_read_access }}"{% if forloop.last == false %},{% endif %}
+                    {% endfor %}
+                ]'
+                data-blocks='[
+                    {% for block in task.input.blocks %}
+                        "{{ block | grant_read_access }}"{% if forloop.last == false %},{% endif %}
+                    {% endfor %}
+                ]'
+                data-labels='[
+                    {% for label in task.input.labels %}
+                        "{{ label }}"{% if forloop.last == false %},{% endif %}
+                    {% endfor %}
+                ]'
+            >
+                <crowd-input name="result" id="resultField" type="hidden"></crowd-input>
+
+                <div id="left-panel">
+                    <!-- Left panel content will be added here -->
+                    <div id="left-panel-header">Pages</div>
+                    <ul id="left-panel-page-list">
+                        <!-- Page images will be added here -->
+                    </ul>
+                </div>
+                <div id="main-content">
+                    <div id="main-content-viewport-container">
+                        <div id="main-content-viewport">
+                            <div id="main-content-panzoom">
+                                <!-- Main image will be added here -->
+                                <div id="ocr-layer"></div>
+                                <div id="annotation-layer"></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div id="right-panel">
+                    <div id="right-panel-labels-section" class="right-panel-section">
+                        <div id="right-panel-labels-header" class="right-panel-section-header">Labels</div>
+                        <div class="right-panel-section-content">
+                            <ul id="right-panel-labels-list">
+                                
+                                <!-- Labels will be added here -->
+                            </ul>
+                        </div>
+                    </div>
+                    <div id="right-panel-annotations-section" class="right-panel-section">
+                        <div id="right-panel-annotations-header" class="right-panel-section-header">Annotations</div>
+                        <div class="right-panel-section-content">
+                            <ul id="right-panel-annotation-list">
+                                <!-- Annotations will be added here -->
+                            </ul>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </crowd-form>
+        <script>
+            const GLOBAL_STATE = {
+                currentPageIndex: 0,
+                pageImageS3Refs: [], // s3 path for each page image
+                pageBlocksData: [], // array of block data for each page
+                labels: [], // array of label strings
+                pageAnnotations: [] // array containing annotation arrays for each page
+            }
+            const LABEL_COLORS = [
+                "#1F77B4", "#FF7F0E", "#2CA02C", "#D62728", "#9467BD",
+                "#8C564B", "#E377C2", "#7F7F7F", "#BCBD22", "#17BECF",
+
+                "#AEC7E8", "#FFBB78", "#98DF8A", "#FF9896", "#C5B0D5",
+                "#C49C94", "#F7B6D2", "#C7C7C7", "#DBDB8D", "#9EDAE5",
+
+                "#393B79", "#637939", "#8C6D31", "#843C39", "#7B4173",
+                "#3182BD", "#31A354", "#756BB1", "#636363", "#E6550D",
+
+                "#969696", "#6BAED6", "#74C476", "#9E9AC8", "#FD8D3C",
+                "#A1D99B", "#BCBDDC", "#FC9272", "#C6DBEF", "#FDD0A2",
+
+                "#BDBDBD", "#D9D9D9", "#AD494A", "#8CA252", "#BD9E39"
+            ]
+
+            function fetchDataBlocks(blockS3Ref) {
+                return fetch(blockS3Ref)
+                    .then(response => response.json())
+                    .then(data => {
+                        return data;
+                    });
+            }
+            function initializeGlobalState() {
+                GLOBAL_STATE.pageImageS3Refs = JSON.parse(document.getElementById('root').dataset.pages);
+                GLOBAL_STATE.pageAnnotations = GLOBAL_STATE.pageImageS3Refs.map(() => []); // initialize empty annotations
+                GLOBAL_STATE.labels = JSON.parse(document.getElementById('root').dataset.labels);
+                const blockS3Refs = JSON.parse(document.getElementById('root').dataset.blocks);
+                const blockDataPromises = blockS3Refs.map(ref => fetchDataBlocks(ref));
+                return Promise.all(blockDataPromises)
+                    .then(blocksDataArray => {
+                        GLOBAL_STATE.pageBlocksData = blocksDataArray;
+                    });
+            }
+            function createPageImageList(pages) {
+                // get id pageImageList and add li items
+                var pageImageList = document.getElementById("left-panel-page-list");
+                pages.forEach(function(page, index) {
+                    var li = document.createElement("li");
+                    
+                    var span = document.createElement("span");
+                    span.textContent = "Page " + (index + 1);
+                    li.onclick = function() {
+                        selectPage(index);
+                    }
+                    li.appendChild(span);
+                    pageImageList.appendChild(li);
+                });
+            }
+            function selectPage(pageIndex) {
+                // Highlight selected page in left panel
+                var pageImageList = document.getElementById("left-panel-page-list");
+                Array.from(pageImageList.children).forEach((li, index) => {
+                    if (index === pageIndex) {
+                        li.classList.add("selected");
+                    } else {
+                        li.classList.remove("selected");
+                    }
+                });
+                GLOBAL_STATE.currentPageIndex = pageIndex;
+
+                clearPanZoomContent();
+                addPanZoomImage(GLOBAL_STATE.pageImageS3Refs[pageIndex]);
+                redrawOCRBoxes(GLOBAL_STATE.pageBlocksData[pageIndex]);
+                redrawAnnotations();
+                redrawAnnotationsInPanel();
+            }
+            function clearPanZoomContent() {
+                var mainContentPanzoom = document.getElementById("main-content-panzoom");
+                mainContentPanzoom.innerHTML = ""; // clear previous content
+            }
+            function addPanZoomImage(src) {
+                var mainContentPanzoom = document.getElementById("main-content-panzoom");
+                var img = document.createElement("img");
+                img.src = src;
+                mainContentPanzoom.appendChild(img);
+                const pz = Panzoom(mainContentPanzoom, {
+                    maxScale: 5,
+                    minScale: 0.5,
+                    smoothScroll: false,
+                });
+                document.getElementById("main-content-viewport").addEventListener('wheel', pz.zoomWithWheel);
+            }
+            function redrawOCRBoxes(blocksData) {
+                if (document.getElementById("ocr-layer")) {
+                    document.getElementById("ocr-layer").remove();
+                }
+                const mainContentPanzoom = document.getElementById("main-content-panzoom");
+                const ocrLayer = document.createElement("div");
+                ocrLayer.id = "ocr-layer";
+
+                // Remove boxes that are part of annotations
+                const pageAnnotations = GLOBAL_STATE.pageAnnotations[GLOBAL_STATE.currentPageIndex];
+                const annotatedBoxIndices = new Set();
+                pageAnnotations.forEach(annotation => {
+                    annotation.ocrBoxes.forEach(box => {
+                        const boxIndex = blocksData.findIndex(b => 
+                            b.x === box.x && b.y === box.y &&
+                            b.width === box.width && b.height === box.height
+                        );
+                        if (boxIndex !== -1) {
+                            annotatedBoxIndices.add(boxIndex);
+                        }
+                    });
+                });
+
+                blocksData.forEach((block, i) => {
+                    if (annotatedBoxIndices.has(i)) {
+                        return; // Skip boxes that are part of annotations
+                    }
+                    const box = document.createElement("div");
+                    box.className = "ocr-box";
+                    box.dataset.idx = i;
+
+                    box.style.left = block.x + "px";
+                    box.style.top = block.y + "px";
+                    box.style.width = block.width + "px";
+                    box.style.height = block.height + "px";
+                    ocrLayer.appendChild(box);
+                });
+                ocrLayer.addEventListener("click", function(event) {
+                    if (event.target.classList.contains("ocr-box")) {
+                        event.target.classList.toggle("selected");
+                    }
+                });
+                mainContentPanzoom.appendChild(ocrLayer);
+            }
+            function clicOcrBox(boxIndex) {
+                // Add selected class to clicked box
+                const ocrLayer = document.getElementById("ocr-layer");
+                const box = ocrLayer.querySelector(`div[data-idx='${boxIndex}']`);
+                box.classList.toggle("selected");
+            }
+
+            function listLabels() {
+                const labelList = document.getElementById("right-panel-labels-list");
+                GLOBAL_STATE.labels.forEach((label, index) => {
+                    const li = document.createElement("li");
+                    const colorDiv = document.createElement("div");
+                    colorDiv.style.marginRight = "8px";
+                    colorDiv.style.display = "inline-block";
+                    colorDiv.style.width = "12px";
+                    colorDiv.style.height = "12px";
+                    colorDiv.style.backgroundColor = LABEL_COLORS[index % LABEL_COLORS.length];
+                    li.onclick = function() {
+                        selectLabel(index);
+                    }
+                    li.appendChild(colorDiv);
+                    li.appendChild(document.createTextNode(label));
+                    labelList.appendChild(li);
+                });
+            }
+
+            function selectLabel(labelIndex) {
+                var selectedOCRBoxes = document.querySelectorAll(".ocr-box.selected");
+                if (selectedOCRBoxes.length === 0) {
+                    alert("Please select at least one OCR box to label.");
+                    return;
+                }
+                // Gather box data
+                const ocrBoxes = Array.from(selectedOCRBoxes).map(boxElem => {
+                    const idx = boxElem.dataset.idx;
+                    return GLOBAL_STATE.pageBlocksData[GLOBAL_STATE.currentPageIndex][idx];
+                });
+                const annotationRecord = createAnnotationRecord(ocrBoxes, GLOBAL_STATE.labels[labelIndex]);
+                // Save annotation
+                GLOBAL_STATE.pageAnnotations[GLOBAL_STATE.currentPageIndex].push(annotationRecord);
+
+                // update crowd form hidden field
+                const resultJson = {
+                    annotations: GLOBAL_STATE.pageAnnotations
+                };
+                document.getElementById('resultField').value =
+                    JSON.stringify(resultJson);
+
+                // Clear selection
+                selectedOCRBoxes.forEach(box => {
+                    box.classList.remove("selected");
+                });
+
+                // Redraw
+                redrawOCRBoxes(GLOBAL_STATE.pageBlocksData[GLOBAL_STATE.currentPageIndex]);
+                redrawAnnotations();
+                redrawAnnotationsInPanel();
+            }
+
+            function createAnnotationRecord(ocrBoxes, label) {
+                // Create object combined x, y, width, height from ocrBoxes array
+                annotationBox = {};
+                let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+                ocrBoxes.forEach(box => {
+                    minX = Math.min(minX, box.x);
+                    minY = Math.min(minY, box.y);
+                    maxX = Math.max(maxX, box.x + box.width);
+                    maxY = Math.max(maxY, box.y + box.height);
+                });
+                annotationBox.x = minX;
+                annotationBox.y = minY;
+                annotationBox.width = maxX - minX;
+                annotationBox.height = maxY - minY;
+                return {
+                    "ocrBoxes": ocrBoxes,
+                    "annotationBox": annotationBox,
+                    "label": label,
+                    "color": LABEL_COLORS[GLOBAL_STATE.labels.indexOf(label) % LABEL_COLORS.length]
+                }
+            }
+            
+            function redrawAnnotations() {
+                if (document.getElementById("annotation-layer")) {
+                    document.getElementById("annotation-layer").remove();
+                }
+                const mainContentPanzoom = document.getElementById("main-content-panzoom");
+                const annotationLayer = document.createElement("div");
+                annotationLayer.id = "annotation-layer";
+                
+                const annotations = GLOBAL_STATE.pageAnnotations[GLOBAL_STATE.currentPageIndex];
+                annotations.forEach(annotation => {
+                    const box = document.createElement("div");
+                    box.className = "annotation-box";
+                    box.style.borderColor = annotation.color;
+                    box.style.backgroundColor = annotation.color + "40"; // add transparency
+                    box.style.left = annotation.annotationBox.x + "px";
+                    box.style.top = annotation.annotationBox.y + "px";
+                    box.style.width = annotation.annotationBox.width + "px";
+                    box.style.height = annotation.annotationBox.height + "px";
+
+                    // Add label text
+                    const labelDiv = document.createElement("div");
+                    labelDiv.style.position = "absolute";
+                    labelDiv.style.top = "-16px";
+                    labelDiv.style.left = "0px";
+                    labelDiv.style.backgroundColor = annotation.color;
+                    labelDiv.style.color = "#fff";
+                    labelDiv.style.padding = "2px 4px";
+                    labelDiv.style.fontSize = "12px";
+                    labelDiv.textContent = annotation.label;
+                    box.appendChild(labelDiv);
+                    annotationLayer.appendChild(box);
+                });
+
+                mainContentPanzoom.appendChild(annotationLayer);
+            }
+            function redrawAnnotationsInPanel() {
+                const annotationList = document.getElementById("right-panel-annotation-list");
+                annotationList.innerHTML = ""; // clear previous list
+                const annotations = GLOBAL_STATE.pageAnnotations[GLOBAL_STATE.currentPageIndex];
+                annotations.forEach((annotation, index) => {
+                    const li = document.createElement("li");
+                    const span = document.createElement("span");
+                    span.textContent = `${index + 1}. ${annotation.label}`;
+                    const deleteBtn = document.createElement("span");
+                    deleteBtn.className = "material-icons delete-icon";
+                    deleteBtn.textContent = "delete";
+                    deleteBtn.style.marginLeft = "10px";
+                    deleteBtn.addEventListener("click", () => {
+                        deleteAnnotation(index);
+                    });
+
+                    li.appendChild(span);
+                    li.appendChild(deleteBtn);
+                    annotationList.appendChild(li);
+                });
+            }
+            function deleteAnnotation(annotationIndex) {
+                GLOBAL_STATE.pageAnnotations[GLOBAL_STATE.currentPageIndex].splice(annotationIndex, 1);
+                // update crowd form hidden field
+                const resultJson = {
+                    annotations: GLOBAL_STATE.pageAnnotations
+                };
+                document.getElementById('resultField').value =
+                    JSON.stringify(resultJson);
+                // Redraw
+                redrawOCRBoxes(GLOBAL_STATE.pageBlocksData[GLOBAL_STATE.currentPageIndex]);
+                redrawAnnotations();
+                redrawAnnotationsInPanel();
+            }
+ 
+            // Main execution flow
+            initializeGlobalState().then(() => {
+                createPageImageList(GLOBAL_STATE.pageImageS3Refs);
+                // Optionally select the first page by default
+                selectPage(0);
+                listLabels();
+            });
+            
+
+        </script>
+        <style>
+            #root {
+                display: flex;
+                height: calc(100vh - 34px);
+                box-sizing: border-box;
+                border-bottom: 1px solid #ccc;
+            }
+            #root .material-icons{
+                color: #888
+            }
+            #left-panel, #right-panel {
+                width: 200px;
+                box-sizing: border-box;
+                overflow-y: auto;
+                background-color: #fff;
+            }
+            #left-panel {
+                border-right: 1px solid #ccc;
+            }
+            #right-panel {
+                border-left: 1px solid #ccc;
+            }
+            #main-content {
+                flex-grow: 1;
+                height: 100%;
+                box-sizing: border-box;
+            }
+
+            /* Left panel style */
+            #left-panel-header {
+                font-weight: bold;
+                padding: 10px;
+                border-bottom: 1px solid #ccc;
+            }
+
+            #left-panel-page-list {
+                list-style-type: none;
+                padding: 0;
+                margin: 0;
+            }
+            #left-panel-page-list li {
+                margin: 2px 3px;
+                padding: 5px 0px;
+                cursor: pointer;
+            }
+            #left-panel-page-list li span {
+                margin: 5px 10px;
+            }
+            #left-panel-page-list li:hover {
+                background-color: #efefef;
+            }
+            #left-panel-page-list li.selected {
+                background-color: #dee8f5;
+            }
+
+            /* Right panel style */
+            #right-panel {
+                display: flex;
+                flex-direction: column;
+                height: 100%;
+            }
+            #right-panel .right-panel-section {
+                flex: 1;
+                border-bottom: 1px solid #ccc;
+                display: flex;
+                flex-direction: column;
+                max-height: 50%;
+            }
+            #right-panel .right-panel-section:last-child {
+                border-bottom: none;
+            }
+            #right-panel .right-panel-section > .right-panel-section-header {
+                font-weight: bold;
+                padding: 10px;
+                border-bottom: 1px solid #ccc;
+            }
+            #right-panel .right-panel-section > .right-panel-section-content {
+                flex: 1;
+                overflow-y: scroll;
+                
+            }
+            #right-panel-labels-list {
+                list-style-type: none;
+                padding: 0;
+                margin: 0;
+            }
+            #right-panel-labels-list li{
+                padding: 10px 5px;
+                border-bottom: 1px solid #ccc;
+            }
+            #right-panel-labels-list li:hover{
+                background-color: #efefef;
+                cursor: pointer;
+            }
+            #right-panel-annotation-list {
+                list-style-type: none;
+                padding: 0;
+                margin: 0;
+            }
+            #right-panel-annotation-list li{
+                padding: 10px 5px;
+                font-size: 12px;
+            }
+            #right-panel-annotation-list li:hover{
+                background-color: #efefef;
+                cursor: pointer;
+            }
+            #right-panel-annotation-list .material-icons.delete-icon{
+                vertical-align: middle;
+                cursor: pointer;
+            }
+            #right-panel-annotation-list .material-icons.delete-icon:hover{
+                color: rgb(117, 9, 9);
+            }
+
+            /* Main content style */
+            #main-content-viewport-container {
+                width: 100%;
+                height: 100%;
+                overflow: hidden;
+            }
+            #main-content-viewport {
+                background-color: #eee;
+                width: 100%;
+                height: 100%;
+                overflow: hidden;
+                position: relative;
+            }
+            #main-content-panzoom {
+                position: absolute;
+                top: 0;
+                left: 0;
+                transform-origin: 0 0; /* needed for stable scaling */
+            }
+            #main-content-panzoom img {
+                display: block;
+                user-select: none;
+                pointer-events: none; /* image won’t capture clicks */
+            }
+            /* OCR box style */
+            #ocr-layer {
+                position: absolute;
+                top: 0;
+                left: 0;
+            }
+            .ocr-box {
+                position: absolute;
+                border: 1px solid rgba(0,0,255,0.3);
+                background: rgba(0,0,255,0.15);
+                pointer-events: auto;
+                cursor: pointer;
+            }
+            .ocr-box.selected {
+                background: rgba(255,215,0,0.4);
+                border-color: gold;
+            }
+            .annotation-box {
+                position: absolute;
+                pointer-events: auto;
+            }
+        </style>
+    </body>
+</html>
